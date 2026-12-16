@@ -20,6 +20,18 @@ add_definitions("-Werror -Wall -pedantic -Wno-unknown-pragmas -Wno-error=strict-
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
+# Apple clang ships no OpenMP runtime and Homebrew-style libomp is keg-only,
+# so point find_package() at the package-manager prefixes that exist.
+if(APPLE)
+    foreach(_prefix
+            /opt/zerobrew/opt/libomp /opt/homebrew/opt/libomp /usr/local/opt/libomp
+            /opt/zerobrew /opt/homebrew /usr/local)
+        if(EXISTS "${_prefix}")
+            list(APPEND CMAKE_PREFIX_PATH "${_prefix}")
+        endif()
+    endforeach()
+endif()
+
 if(USE_OPENMP)
     find_package(OpenMP REQUIRED)
 

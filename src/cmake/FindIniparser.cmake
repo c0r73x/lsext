@@ -20,6 +20,7 @@ if (INIPARSER_LIBRARIES AND INIPARSER_INCLUDE_DIRS)
 else (INIPARSER_LIBRARIES AND INIPARSER_INCLUDE_DIRS)
   find_path(INIPARSER_INCLUDE_DIR
     NAMES
+      iniparser/iniparser.h
       iniparser.h
     PATHS
       /usr/include/iniparser
@@ -30,6 +31,7 @@ else (INIPARSER_LIBRARIES AND INIPARSER_INCLUDE_DIRS)
       /opt/local/include
       /opt/homebrew/include
       /opt/homebrew/include/iniparser
+      /opt/zerobrew/include
       /sw/include
   )
 
@@ -42,6 +44,7 @@ else (INIPARSER_LIBRARIES AND INIPARSER_INCLUDE_DIRS)
       /usr/local/lib
       /opt/local/lib
       /opt/homebrew/lib
+      /opt/zerobrew/lib
       /sw/lib
   )
 
