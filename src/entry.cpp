@@ -1081,7 +1081,9 @@ const std::string &Entry::findNameColor(const std::string &file)
     return color_table.fallback;
 }
 
-// Color for a LS_COLORS type key, nullptr when it is not set
+// Color for a LS_COLORS type key, nullptr when it is not set. Like GNU ls
+// is_colored(), an empty, "0" or "00" value counts as not set, so e.g.
+// ex=00 falls through to the fi/extension colors instead of plain text.
 static const std::string *typeColor(const char *type)
 {
     if (!settings.colors) {
@@ -1090,11 +1092,18 @@ static const std::string *typeColor(const char *type)
 
     auto c = color_table.types.find(type);
 
-    if (c != color_table.types.end() && c->second != "target") {
-        return &c->second;
+    if (c == color_table.types.end()) {
+        return nullptr;
     }
 
-    return nullptr;
+    const std::string &v = c->second;
+
+    if (v == "target" || v == "\033[m" || v == "\033[0m" ||
+            v == "\033[00m") {
+        return nullptr;
+    }
+
+    return &v;
 }
 
 // Same precedence as GNU ls: su/sg/ex only for regular files (before the
