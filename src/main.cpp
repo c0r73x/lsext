@@ -281,6 +281,20 @@ static void collectStatus(git_repository *repo, RepoContext *ctx,
                     #pragma omp atomic
                     f |= GIT_STATUS_IGNORED;
                 }
+            } else if (status->status == GIT_STATUS_WT_NEW) {
+                // ignore rules still apply inside an untracked directory
+                // (git status --ignored lists those files as ignored)
+                for (const auto &child : ctx->index) {
+                    int ignored = 0;
+                    std::string rel = ctx->prefix + child.first;
+
+                    if (git_ignore_path_is_ignored(&ignored, repo,
+                                                   rel.c_str()) == 0 &&
+                            ignored != 0) {
+                        #pragma omp atomic
+                        ctx->flags[child.second] |= GIT_STATUS_IGNORED;
+                    }
+                }
             }
 
             continue;
@@ -1591,8 +1605,14 @@ int main(int argc, const char *argv[])
     for (const char *curr : args) {
         struct stat st = {0};
 
-        // follow a symlinked argument so links to directories get listed
-        if (stat(curr, &st) < 0 && lstat(curr, &st) < 0) {
+        // Follow a symlinked argument so links to directories get listed,
+        // except in a long listing, which shows the link itself like ls -l
+        // does (unless -L is given or the name ends in a slash).
+        const size_t len = strlen(curr);
+        const bool follow = !settings.list || settings.resolve_links ||
+                            (len > 0 && curr[len - 1] == '/');
+
+        if ((!follow || stat(curr, &st) < 0) && lstat(curr, &st) < 0) {
             fprintf(stderr, "Unable to open %s!\n", curr);
             failure(2);
         } else if (S_ISDIR(st.st_mode)) {

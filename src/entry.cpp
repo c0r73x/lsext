@@ -163,6 +163,35 @@ void loadMounts()
     free(line);
     fclose(fp);
 }
+
+#ifdef STATX_ATTR_MOUNT_ROOT
+// A bind mount from the same filesystem keeps st_dev, so the device check
+// misses it. Only when that device is mounted more than once can a
+// directory be such a mount, then statx() tells for sure (Linux 5.8+).
+bool isBindMountRoot(const std::string &path, dev_t dev)
+{
+    std::call_once(mounts_once, loadMounts);
+
+    size_t count = 0;
+
+    for (const auto &mnt : mounts) {
+        if (mnt.dev == dev && ++count > 1) {
+            break;
+        }
+    }
+
+    if (count < 2) {
+        return false;
+    }
+
+    struct statx stx = {};
+
+    return statx(AT_FDCWD, path.c_str(),
+                 AT_STATX_DONT_SYNC | AT_NO_AUTOMOUNT, 0, &stx) == 0 &&
+           (stx.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT) != 0 &&
+           (stx.stx_attributes & STATX_ATTR_MOUNT_ROOT) != 0;
+}
+#endif /* STATX_ATTR_MOUNT_ROOT */
 #elif __APPLE__
 // Copy the mount table once. getmntinfo() hands out a static buffer that
 // is reallocated by every call, so it must not be used from the threads.
@@ -550,9 +579,19 @@ std::string Entry::isMountpoint(const struct stat *st,
             }
         }
 
-        if (parent != nullptr &&
-                (st->st_dev != parent->st_dev ||
-                 (same_ino_is_mount && st->st_ino == parent->st_ino))) {
+        bool mounted = parent != nullptr &&
+                       (st->st_dev != parent->st_dev ||
+                        (same_ino_is_mount && st->st_ino == parent->st_ino));
+
+        #if defined(__linux__) && defined(STATX_ATTR_MOUNT_ROOT)
+
+        if (!mounted && parent != nullptr) {
+            mounted = isBindMountRoot(fullpath, st->st_dev);
+        }
+
+        #endif
+
+        if (mounted) {
             std::call_once(mounts_once, loadMounts);
 
             for (const auto &mnt : mounts) {
