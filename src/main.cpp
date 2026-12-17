@@ -9,6 +9,8 @@ extern "C" {
 #include <unistd.h>
 
 #define STB_SPRINTF_IMPLEMENTATION
+// the unaligned 4-byte loads are undefined behavior (UBSan reports them)
+#define STB_SPRINTF_NOUNALIGNED
 #include <stb_sprintf.h>
 
 #ifdef USE_GIT
@@ -19,7 +21,11 @@ extern "C" {
 #ifdef USE_OPENMP
     #include <omp.h>
     #ifdef __GLIBCXX__
+        // clang flags libstdc++'s own use of std::binary_function here
+        #pragma GCC diagnostic push
+        #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
         #include <parallel/algorithm>
+        #pragma GCC diagnostic pop
     #endif
 #endif
 
@@ -394,6 +400,33 @@ static unsigned int repoflags(const std::string &path,
         }
 
         git_diff_free(diff);
+
+        // The work tree matches the index, but changes can still be
+        // staged (HEAD to index), which git status also counts.
+        if ((flags & GIT_DIR_DIRTY) == 0) {
+            git_object *tree = nullptr;
+
+            if (git_revparse_single(&tree, repo, "HEAD^{tree}") == 0) {
+                git_diff_options topts = GIT_DIFF_OPTIONS_INIT;
+                topts.ignore_submodules = GIT_SUBMODULE_IGNORE_DIRTY;
+                topts.notify_cb = opts.notify_cb;
+
+                git_diff *staged = nullptr;
+                error = git_diff_tree_to_index(
+                            &staged, repo, reinterpret_cast<git_tree *>(tree),
+                            index, &topts);
+
+                if (error == GIT_EUSER ||
+                        (staged != nullptr && git_diff_num_deltas(staged) > 0)) {
+                    flags |= GIT_DIR_DIRTY;
+                }
+
+                git_diff_free(staged);
+                git_object_free(tree);
+            } else if (git_index_entrycount(index) > 0) {
+                flags |= GIT_DIR_DIRTY; // no commits yet, files staged
+            }
+        }
 
         git_index_free(index);
     }
@@ -1284,6 +1317,7 @@ void printHelp(const char *name)
         {"-L, --resolve-links", "show the target of symlinks instead of the link"},
         {"-M, --resolve-mounts", "show the device of mount points (with -l)"},
         {"-n, --numeric-uid-gid", "show numeric user and group ids"},
+        {"-N", "ignore the config file"},
         {"-r, --reversed", "reverse the sort order"},
         {"-A, --sort-name", "sort by name"},
         {"-S, --sort-size", "sort by size"},
