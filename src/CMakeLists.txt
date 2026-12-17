@@ -48,11 +48,8 @@ endif()
 if(USE_TCMALLOC)
     find_package(libtcmalloc REQUIRED)
 
-    if (TCMALLOC_FOUND)
+    if (libtcmalloc_FOUND)
         add_definitions(-DUSE_TCMALLOC)
-
-        set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${TCMALLOC_C_FLAGS}")
-        set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${TCMALLOC_CXX_FLAGS}")
     endif()
 else()
     set (TCMALLOC_LIBRARY "")
@@ -66,11 +63,11 @@ if(USE_GIT)
             set (GIT_INCLUDE_DIR "${LIBGIT2_INCLUDE_DIR}")
             set (GIT_LIBRARY "${LIBGIT2_LIBRARIES}")
         endif()
-    else()
-        set(CMAKE_EXE_LINKER_FLAGS
-            "${CMAKE_EXE_LINKER_FLAGS} -Wl,-rpath -Wl,/usr/local/lib"
-        )
 
+        # keep an rpath to a libgit2 outside the default linker paths
+        # (e.g. /usr/local/lib on Linux) in the installed binary too
+        set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
+    else()
         set (GIT_INCLUDE_DIR "${CMAKE_CURRENT_LIST_DIR}/../externals/libgit2/include")
         set (GIT_LIBRARY "${CMAKE_CURRENT_LIST_DIR}/../externals/libgit2/build/libgit2.a")
 

@@ -7,6 +7,8 @@ pipeline
         {
             steps
             {
+                sh 'git submodule sync --recursive'
+                sh 'git submodule update --init --recursive'
                 sh 'make'
             }
         }
