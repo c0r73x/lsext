@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,11 +18,11 @@ extern "C" {
     #include <dirent.h>
     #include <fcntl.h>
     #include <grp.h>
-    #include <libgen.h>
     #include <pwd.h>
     #include <sys/stat.h>
     #include <sys/xattr.h>
     #include <unistd.h>
+    #include <wchar.h>
     #include <stb_sprintf.h>
 
     #ifdef __linux__
@@ -72,7 +73,7 @@ std::shared_mutex id_mutex;
 std::unordered_map<uid_t, std::string> uid_cache;
 std::unordered_map<gid_t, std::string> gid_cache;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 struct MountEntry {
     dev_t dev;
     std::string fsname;
@@ -80,7 +81,9 @@ struct MountEntry {
 
 std::once_flag mounts_once;
 std::vector<MountEntry> mounts;
+#endif
 
+#ifdef __linux__
 // "\040" style escapes used by the kernel in mountinfo
 std::string unescapeMount(const char *s, size_t len)
 {
@@ -160,7 +163,50 @@ void loadMounts()
     free(line);
     fclose(fp);
 }
+#elif __APPLE__
+// Copy the mount table once. getmntinfo() hands out a static buffer that
+// is reallocated by every call, so it must not be used from the threads.
+void loadMounts()
+{
+    int num = getfsstat(nullptr, 0, MNT_NOWAIT);
+
+    if (num <= 0) {
+        return;
+    }
+
+    std::vector<struct statfs> buf(num);
+    num = getfsstat(buf.data(), static_cast<int>(buf.size() *
+                                                 sizeof(struct statfs)),
+                    MNT_NOWAIT);
+
+    for (int i = 0; i < num; i++) {
+        mounts.push_back({
+            static_cast<dev_t>(buf[i].f_fsid.val[0]),
+            &buf[i].f_mntfromname[0]
+        });
+    }
+}
 #endif
+
+// dirname() that leaves its argument alone and keeps no static state,
+// so it is safe from the threads (macOS dirname() returns a shared buffer).
+std::string parentDir(const std::string &path)
+{
+    size_t end = path.find_last_not_of('/');
+
+    if (end == std::string::npos) {
+        return path.empty() ? "." : "/";
+    }
+
+    size_t slash = path.rfind('/', end);
+
+    if (slash == std::string::npos) {
+        return ".";
+    }
+
+    end = path.find_last_not_of('/', slash);
+    return (end == std::string::npos) ? "/" : path.substr(0, end + 1);
+}
 
 inline void appendInt(std::string &out, int value)
 {
@@ -188,6 +234,22 @@ inline void appendEscape(std::string &out, color_t color)
     }
 }
 
+#ifdef USE_GIT
+// Name color for the override_git_*_color settings: the escape and the
+// symbol without a trailing reset, so the name that follows keeps the color.
+std::string overrideColor(const std::string &symbol, color_t color)
+{
+    std::string out;
+
+    if (settings.colors) {
+        appendEscape(out, color);
+    }
+
+    out += symbol;
+    return out;
+}
+#endif
+
 color_t permColor(char c)
 {
     switch (c) {
@@ -197,7 +259,8 @@ color_t permColor(char c)
         case 'c':
             return settings.color.perm.special;
 
-        case 's':
+        // setuid/setgid/sticky, 'S'/'T' when the execute bit is not set
+        case 's': case 'S': case 'T':
             return settings.color.perm.sticky;
 
         case 'l':
@@ -389,8 +452,8 @@ std::string Entry::colorize(std::string_view input, color_t color)
     return std::string(input);
 }
 
-// Visible length: escape sequences are skipped and each UTF-8 code point
-// counts as one column.
+// Visible length: escape sequences are skipped and UTF-8 characters count
+// as their terminal width (wide CJK/emoji 2, combining marks 0).
 uint32_t Entry::cleanlen(std::string_view input)
 {
     uint32_t len = 0;
@@ -399,6 +462,47 @@ uint32_t Entry::cleanlen(std::string_view input)
 
     while (i < n) {
         auto c = static_cast<unsigned char>(input[i]);
+
+        if (c >= 0x80u) {
+            // sequence length and payload bits of the lead byte
+            size_t seq = 0;
+            uint32_t cp = 0;
+
+            if ((c & 0xE0u) == 0xC0u) {
+                seq = 2;
+                cp = c & 0x1Fu;
+            } else if ((c & 0xF0u) == 0xE0u) {
+                seq = 3;
+                cp = c & 0x0Fu;
+            } else if ((c & 0xF8u) == 0xF0u) {
+                seq = 4;
+                cp = c & 0x07u;
+            }
+
+            size_t j = 1;
+
+            for (; seq != 0 && j < seq && i + j < n; j++) {
+                auto cc = static_cast<unsigned char>(input[i + j]);
+
+                if ((cc & 0xC0u) != 0x80u) {
+                    break;
+                }
+
+                cp = (cp << 6u) | (cc & 0x3Fu);
+            }
+
+            if (seq == 0 || j != seq) {
+                // stray or truncated byte, the terminal shows one cell
+                len++;
+                i++;
+                continue;
+            }
+
+            int w = wcwidth(static_cast<wchar_t>(cp));
+            len += (w < 0) ? 1u : static_cast<uint32_t>(w);
+            i += seq;
+            continue;
+        }
 
         if (c == '\033') {
             size_t j = i + 1;
@@ -418,10 +522,7 @@ uint32_t Entry::cleanlen(std::string_view input)
             }
         }
 
-        if ((c & 0xC0u) != 0x80u) {
-            len++;
-        }
-
+        len++;
         i++;
     }
 
@@ -431,24 +532,27 @@ uint32_t Entry::cleanlen(std::string_view input)
 std::string Entry::isMountpoint(const struct stat *st,
                                 const struct stat *parent)
 {
+    #if defined(__linux__) || defined(__APPLE__)
+
     if (settings.resolve_mounts && settings.list) {
         struct stat pst = {0};
+        bool same_ino_is_mount = true;
 
         if (parent == nullptr) {
-            std::string copy = fullpath;
-
-            if (stat(dirname(&copy[0]), &pst) != 0) {
-                parent = nullptr;
-            } else {
+            // "<dir>/.." is the real parent even when fullpath came from a
+            // resolved symlink like "." (dirname() would give the dir
+            // itself and every self link would look like a mountpoint)
+            if (stat((fullpath + "/..").c_str(), &pst) == 0) {
                 parent = &pst;
+            } else if (stat(parentDir(fullpath).c_str(), &pst) == 0) {
+                parent = &pst;
+                same_ino_is_mount = false;
             }
         }
 
         if (parent != nullptr &&
                 (st->st_dev != parent->st_dev ||
-                 st->st_ino == parent->st_ino)) {
-            #ifdef __linux__
-
+                 (same_ino_is_mount && st->st_ino == parent->st_ino))) {
             std::call_once(mounts_once, loadMounts);
 
             for (const auto &mnt : mounts) {
@@ -472,38 +576,13 @@ std::string Entry::isMountpoint(const struct stat *st,
                            settings.color.suffix.mountpoint
                        );
             }
-
-            #elif __APPLE__
-
-            struct statfs *mnts;
-            int num = getmntinfo(&mnts, MNT_NOWAIT);
-
-            for (int i = 0; i < num; i++) {
-                if (st->st_dev == mnts[i].f_fsid.val[0]) {
-                    struct stat target = {0};
-
-                    this->islink = true;
-                    this->target = mnts[i].f_mntfromname;
-
-                    if (stat(mnts[i].f_mntfromname, &target) == 0) {
-                        this->target_color = getColor(
-                                                 mnts[i].f_mntfromname,
-                                                 target.st_mode
-                                             );
-                    } else {
-                        this->target_color = findColor(SLK_CHR);
-                    }
-
-                    return colorize(
-                               settings.symbols.suffix.mountpoint,
-                               settings.color.suffix.mountpoint
-                           );
-                }
-            }
-
-            #endif
         }
     }
+
+    #else
+    (void)st;
+    (void)parent;
+    #endif
 
     return colorize(
                settings.symbols.suffix.dir,
@@ -526,7 +605,6 @@ static std::string resolveId(unsigned int id, bool isgroup)
         }
     }
 
-    char buf[PATH_MAX] = {0};
     const char *name = nullptr;
 
     struct passwd pw = {};
@@ -534,20 +612,30 @@ static std::string resolveId(unsigned int id, bool isgroup)
     struct group gr = {};
     struct group *grp = nullptr;
 
-    if (!settings.numeric_id) {
-        if (isgroup) {
-            if (getgrgid_r(id, &gr, &buf[0], sizeof(buf), &grp) == 0 &&
-                    grp != nullptr && grp->gr_name != nullptr &&
-                    grp->gr_name[0] != '\0') {
-                name = grp->gr_name;
-            }
-        } else {
-            if (getpwuid_r(id, &pw, &buf[0], sizeof(buf), &pwp) == 0 &&
-                    pwp != nullptr && pwp->pw_name != nullptr &&
-                    pwp->pw_name[0] != '\0') {
-                name = pwp->pw_name;
-            }
+    // members of big (LDAP) groups do not fit a fixed buffer, grow it on
+    // ERANGE instead of falling back to the numeric id
+    long hint = sysconf(isgroup ? _SC_GETGR_R_SIZE_MAX : _SC_GETPW_R_SIZE_MAX);
+    std::vector<char> buf(hint > 0 ? static_cast<size_t>(hint) : 4096);
+
+    while (!settings.numeric_id) {
+        int rc = isgroup ?
+                 getgrgid_r(id, &gr, buf.data(), buf.size(), &grp) :
+                 getpwuid_r(id, &pw, buf.data(), buf.size(), &pwp);
+
+        if (rc == ERANGE && buf.size() < (1u << 24u)) {
+            buf.resize(buf.size() * 2);
+            continue;
         }
+
+        if (rc == 0 && isgroup && grp != nullptr &&
+                grp->gr_name != nullptr && grp->gr_name[0] != '\0') {
+            name = grp->gr_name;
+        } else if (rc == 0 && !isgroup && pwp != nullptr &&
+                   pwp->pw_name != nullptr && pwp->pw_name[0] != '\0') {
+            name = pwp->pw_name;
+        }
+
+        break;
     }
 
     char idbuf[16] = {0};
@@ -568,7 +656,8 @@ Entry::Entry(
     const std::string &file,
     const char *fullpath,
     const struct stat *st,
-    const struct stat *parent
+    const struct stat *parent,
+    int dfd
 ) :
     file(file),
     fullpath(fullpath),
@@ -593,41 +682,38 @@ Entry::Entry(
         #ifdef S_ISLNK
 
         if (S_ISLNK(st->st_mode) && !settings.resolve_links) { // NOLINT
+            // relative to the directory fd when there is one, long paths
+            // would fail with ENAMETOOLONG
+            const char *path = (dfd == AT_FDCWD) ? fullpath : file.c_str();
+
+            // lstat() said link, so it is one even if the target can not
+            // be read
+            if (settings.list) {
+                this->suffix = colorize(
+                                   settings.symbols.suffix.link,
+                                   settings.color.suffix.link
+                               );
+            }
+
+            this->islink = true;
+
             char target[PATH_MAX];
-            ssize_t len = readlink(fullpath, &target[0], sizeof(target) - 1);
+            ssize_t len = readlinkat(dfd, path, &target[0],
+                                     sizeof(target) - 1);
 
             if (len >= 0) {
-                target[len] = '\0';
-
-                if (settings.list) {
-                    this->suffix = colorize(
-                                       settings.symbols.suffix.link,
-                                       settings.color.suffix.link
-                                   );
-                }
-
-                this->islink = true;
                 this->target.assign(&target[0], len);
+            }
 
-                std::string fpath;
+            // stat() follows the whole chain, a -> b -> missing is an orphan
+            struct stat tst = {0};
 
-                if (target[0] != '/') {
-                    std::string copy = this->fullpath;
-                    // NOLINTNEXTLINE
-                    fpath = std::string(dirname(&copy[0])) + "/" + this->target;
-                } else {
-                    fpath = this->target;
-                }
-
-                struct stat tst = {0};
-
-                if ((lstat(fpath.c_str(), &tst)) < 0) {
-                    this->color = findColor(SLK_ORPHAN);
-                    this->target_color = findColor(SLK_MISSING);
-                } else {
-                    this->color = getColor(file, tst.st_mode);
-                    this->target_color = getColor(this->target, tst.st_mode);
-                }
+            if (fstatat(dfd, path, &tst, 0) < 0) {
+                this->color = findColor(SLK_ORPHAN);
+                this->target_color = findColor(SLK_MISSING);
+            } else {
+                this->color = getColor(file, tst.st_mode);
+                this->target_color = getColor(this->target, tst.st_mode);
             }
         }
 
@@ -651,7 +737,8 @@ Entry::Entry(
         if (S_ISDIR(st->st_mode)) { // NOLINT
             this->isdir = true;
             this->suffix = isMountpoint(st, parent);
-        } else if ((st->st_mode & S_IEXEC) != 0 && !islink) { // NOLINT
+        } else if (S_ISREG(st->st_mode) && // NOLINT
+                   (st->st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0) {
             this->suffix = colorize(
                                settings.symbols.suffix.exec,
                                settings.color.suffix.exec
@@ -704,7 +791,7 @@ void Entry::setGit(unsigned int flags)
             }
 
             if (settings.override_git_repo_color) {
-                this->color = colorize(*symbol, color);
+                this->color = overrideColor(*symbol, color);
             } else {
                 this->git = colorize(*symbol, color);
             }
@@ -724,7 +811,7 @@ void Entry::setGit(unsigned int flags)
             }
 
             if (settings.override_git_dir_color) {
-                this->color = colorize(*symbol + file, color);
+                this->color = overrideColor(*symbol, color);
             } else {
                 this->git = colorize(*symbol, color);
             }
@@ -736,21 +823,29 @@ void Entry::setGit(unsigned int flags)
         } else if ((flags & GIT_STATUS_CONFLICTED) != 0) {
             color = settings.color.git.conflict;
             symbol = &settings.symbols.git.conflict;
-        } else if ((flags & GIT_STATUS_WT_MODIFIED) != 0) {
+        } else if ((flags & (GIT_STATUS_WT_MODIFIED |
+                              GIT_STATUS_INDEX_MODIFIED)) != 0) {
             color = settings.color.git.modified;
             symbol = &settings.symbols.git.modified;
-        } else if ((flags & GIT_STATUS_WT_RENAMED) != 0) {
+        } else if ((flags & (GIT_STATUS_WT_RENAMED |
+                              GIT_STATUS_INDEX_RENAMED)) != 0) {
             color = settings.color.git.renamed;
             symbol = &settings.symbols.git.renamed;
         } else if ((flags & GIT_STATUS_INDEX_NEW) != 0) {
             color = settings.color.git.added;
             symbol = &settings.symbols.git.added;
-        } else if ((flags & GIT_STATUS_WT_TYPECHANGE) != 0) {
+        } else if ((flags & (GIT_STATUS_WT_TYPECHANGE |
+                              GIT_STATUS_INDEX_TYPECHANGE)) != 0) {
             color = settings.color.git.typechange;
             symbol = &settings.symbols.git.typechange;
         } else if ((flags & GIT_STATUS_WT_UNREADABLE) != 0) {
             color = settings.color.git.unreadable;
             symbol = &settings.symbols.git.unreadable;
+        } else if ((flags & (GIT_STATUS_WT_NEW |
+                              GIT_STATUS_INDEX_DELETED)) != 0) {
+            // removed from the index (git rm --cached) but still on disk
+            color = settings.color.git.untracked;
+            symbol = &settings.symbols.git.untracked;
         } else if ((flags & GIT_ISTRACKED) != 0) {
             color = settings.color.git.unchanged;
             symbol = &settings.symbols.git.unchanged;
@@ -820,6 +915,12 @@ std::string Entry::format(char c, DateFormat *rel, DateFormat *iso)
 
         case 'r':
         case 't': {
+            // mode 0 = no stat (broken -L target), mtime 0 is a real date
+            if (mode == 0) {
+                output = "?";
+                break;
+            }
+
             if (rel->first.empty() && rel->second.empty()) {
                 *rel = relativeTime(modified, recent);
             }
@@ -839,7 +940,9 @@ std::string Entry::format(char c, DateFormat *rel, DateFormat *iso)
         }
 
         case 'c': {
-            output = humanTime(modified, recent);
+            output = (mode == 0) ?
+                     colorize("-", settings.color.date.other) :
+                     humanTime(modified, recent);
             break;
         }
 
@@ -978,22 +1081,62 @@ const std::string &Entry::findNameColor(const std::string &file)
     return color_table.fallback;
 }
 
+// Color for a LS_COLORS type key, nullptr when it is not set
+static const std::string *typeColor(const char *type)
+{
+    if (!settings.colors) {
+        return nullptr;
+    }
+
+    auto c = color_table.types.find(type);
+
+    if (c != color_table.types.end() && c->second != "target") {
+        return &c->second;
+    }
+
+    return nullptr;
+}
+
+// Same precedence as GNU ls: su/sg/ex only for regular files (before the
+// name patterns), tw/ow/st only for directories, each only when set.
 const std::string &Entry::getColor(const std::string &file, uint32_t mode)
 {
-    if ((mode & S_ISUID) != 0) { // NOLINT
-        return findColor(SLK_SUID);
-    }
+    const std::string *c = nullptr;
 
-    if ((mode & S_ISGID) != 0) { // NOLINT
-        return findColor(SLK_SGID);
-    }
+    if (S_ISREG(mode)) { // NOLINT
+        if ((mode & S_ISUID) != 0 && (c = typeColor(SLK_SUID)) != nullptr) {
+            return *c;
+        }
 
-    if ((mode & S_ISVTX) != 0) { // NOLINT
-        return findColor((mode & S_IWOTH) ? SLK_OWT : SLK_STICKY); // NOLINT
+        if ((mode & S_ISGID) != 0 && (c = typeColor(SLK_SGID)) != nullptr) {
+            return *c;
+        }
+
+        if ((mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0 && // NOLINT
+                (c = typeColor(SLK_EXEC)) != nullptr) {
+            return *c;
+        }
+
+        return findNameColor(file);
     }
 
     if (S_ISDIR(mode)) { // NOLINT
-        return findColor((mode & S_IWOTH) ? SLK_OWR : SLK_DIR); // NOLINT
+        const bool sticky = (mode & S_ISVTX) != 0; // NOLINT
+        const bool owrite = (mode & S_IWOTH) != 0; // NOLINT
+
+        if (sticky && owrite && (c = typeColor(SLK_OWT)) != nullptr) {
+            return *c;
+        }
+
+        if (owrite && (c = typeColor(SLK_OWR)) != nullptr) {
+            return *c;
+        }
+
+        if (sticky && (c = typeColor(SLK_STICKY)) != nullptr) {
+            return *c;
+        }
+
+        return findColor(SLK_DIR);
     }
 
     if (S_ISBLK(mode)) { // NOLINT
@@ -1203,7 +1346,7 @@ std::string Entry::lsPerms(uint32_t mode)
     }
 
     if ((mode & S_ISGID) != 0) { // NOLINT
-        bits[6] = (mode & S_IXGRP) != 0 ? 's' : 'l'; // NOLINT
+        bits[6] = (mode & S_IXGRP) != 0 ? 's' : 'S'; // NOLINT
     }
 
     if ((mode & S_ISVTX) != 0) { // NOLINT
@@ -1237,7 +1380,12 @@ std::string Entry::unitConv(float size)
     char csize[32] = {0};
 
     for (size_t i = 0; i < std::size(units); i++) {
-        if ((size / 1024) <= 1.f) {
+        // tenths, rounded the way they are printed, so 1023.96K is 1M
+        // and not 1024.0K
+        const long long tenths = (size < 1024.f) ?
+                                 std::llround(size * 10.f) : 10240;
+
+        if (tenths < 10240) {
             color_t c_symbol = {0};
             color_t c_unit = {0};
 
@@ -1249,12 +1397,13 @@ std::string Entry::unitConv(float size)
                 c_unit = settings.color.size.number;
             }
 
-            if (static_cast<int>(size * 10) % 10 == 0) {
+            if (tenths % 10 == 0) {
                 // NOLINTNEXTLINE
-                stbsp_snprintf(&csize[0], sizeof(csize), "%d", static_cast<int>(size));
+                stbsp_snprintf(&csize[0], sizeof(csize), "%lld", tenths / 10);
             } else {
                 // NOLINTNEXTLINE
-                stbsp_snprintf(&csize[0], sizeof(csize), "%.1f", size);
+                stbsp_snprintf(&csize[0], sizeof(csize), "%lld.%lld",
+                               tenths / 10, tenths % 10);
             }
 
             std::string unit = colorize(&csize[0], c_unit); // NOLINT
@@ -1345,10 +1494,6 @@ DateFormat Entry::isoTime(time_t ftime, const color_t *recent)
 // "5 mins ago" style, or a date once older than date_after
 std::string Entry::humanTime(time_t ftime, const color_t *recent)
 {
-    if (ftime == 0) {
-        return colorize("-", settings.color.date.other);
-    }
-
     const int64_t delta = now - ftime;
 
     if (delta < 1) {
@@ -1417,10 +1562,6 @@ DateFormat Entry::relativeTime(time_t ftime, const color_t *recent)
 {
     int64_t delta = now - ftime;
     int64_t rel = delta;
-
-    if (ftime == 0) {
-        return DateFormat("?", "?"); // NOLINT
-    }
 
     if (delta < 10) {
         return toDateFormat("<", DATE_SEC, recent); // NOLINT

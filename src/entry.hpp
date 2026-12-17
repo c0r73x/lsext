@@ -12,6 +12,7 @@
 
 extern "C" {
 #include <iniparser/iniparser.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 }
@@ -311,7 +312,9 @@ public:
         const std::string &file,
         const char *fullpath,
         const struct stat *st,
-        const struct stat *parent
+        const struct stat *parent,
+        // directory file is relative to, AT_FDCWD = use fullpath
+        int dfd = AT_FDCWD
     );
 
     Entry(const Entry &) = delete;
