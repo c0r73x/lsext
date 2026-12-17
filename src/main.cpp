@@ -4,7 +4,6 @@ extern "C" {
 #include <dirent.h>
 #include <fcntl.h>
 #include <getopt.h>
-#include <libgen.h>
 #include <pwd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -25,7 +24,11 @@ extern "C" {
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <climits>
+#include <clocale>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -67,6 +70,19 @@ static int teamSize(size_t work)
 
 settings_t settings = {0};
 
+// ls style exit status: 1 for minor problems, 2 when a command line
+// argument could not be accessed. Only ever raised, also from threads.
+static std::atomic<int> exit_status{EXIT_SUCCESS};
+
+static void failure(int status)
+{
+    int current = exit_status.load(std::memory_order_relaxed);
+
+    while (current < status &&
+            !exit_status.compare_exchange_weak(current, status)) {
+    }
+}
+
 static bool path_prefix(const char *prefix, const char *path)
 {
     prefix++;
@@ -93,6 +109,10 @@ static bool path_prefix(const char *prefix, const char *path)
 }
 
 #ifdef USE_GIT
+// Something ignored below a directory. Only used while folding, resolved
+// to GIT_STATUS_IGNORED (nothing else below) or dropped before setGit.
+#define GIT_SUBTREE_IGNORED (1u << 23u)
+
 struct RepoContext {
     git_repository *repo = nullptr;
     std::string workdir;
@@ -198,9 +218,13 @@ static void collectStatus(git_repository *repo, RepoContext *ctx,
                           const std::vector<std::string> &paths)
 {
     git_status_options opts = GIT_STATUS_OPTIONS_INIT;
+    // Untracked directories are reported as a whole ("new/"), they are
+    // not walked any further than needed to tell untracked from ignored.
     opts.flags = (
                      GIT_STATUS_OPT_INCLUDE_IGNORED |
+                     GIT_STATUS_OPT_INCLUDE_UNTRACKED |
                      GIT_STATUS_OPT_INCLUDE_UNMODIFIED |
+                     GIT_STATUS_OPT_RENAMES_HEAD_TO_INDEX |
                      GIT_STATUS_OPT_EXCLUDE_SUBMODULES |
                      GIT_STATUS_OPT_DISABLE_PATHSPEC_MATCH
                  );
@@ -242,6 +266,20 @@ static void collectStatus(git_repository *repo, RepoContext *ctx,
         }
 
         const char *rest = filePath + ctx->prefix.length();
+
+        if (*rest == '\0') {
+            // the listed directory itself as a whole, everything in an
+            // untracked one is untracked already (no flags)
+            if (status->status == GIT_STATUS_IGNORED) {
+                for (auto &f : ctx->flags) {
+                    #pragma omp atomic
+                    f |= GIT_STATUS_IGNORED;
+                }
+            }
+
+            continue;
+        }
+
         const char *slash = strchr(rest, '/');
 
         if (slash == nullptr) {
@@ -261,8 +299,15 @@ static void collectStatus(git_repository *repo, RepoContext *ctx,
 
         if (slash == nullptr || slash[1] == '\0') {
             // a file, or a directory reported as a whole ("build/")
-            add = status->status | GIT_ISTRACKED;
-        } else if (status->status != GIT_STATUS_IGNORED) {
+            add = status->status;
+
+            if (status->status != GIT_STATUS_WT_NEW) {
+                add |= GIT_ISTRACKED;
+            }
+        } else if (status->status == GIT_STATUS_IGNORED) {
+            // only counts when nothing else is below the directory
+            add = GIT_SUBTREE_IGNORED;
+        } else {
             add = GIT_ISTRACKED;
 
             if (status->status != GIT_STATUS_CURRENT) {
@@ -372,6 +417,7 @@ static Entry *makeEntry(int dfd, const std::string &dirprefix,
 
     if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
         fprintf(stderr, "Unable to get stats for %s\n", fullpath.c_str());
+        failure(dfd == AT_FDCWD ? 2 : 1);
         return nullptr;
     }
 
@@ -386,20 +432,29 @@ static Entry *makeEntry(int dfd, const std::string &dirprefix,
             std::string lpath;
 
             if (target[0] != '/') {
-                std::string copy = fullpath;
-                lpath = std::string(dirname(&copy[0])) + "/" + &target[0];
+                // not dirname(), it may share one static buffer between
+                // threads (macOS)
+                const size_t slash = fullpath.rfind('/');
+                lpath = (slash == std::string::npos) ?
+                        std::string(".") : fullpath.substr(0, slash);
+                lpath += '/';
+                lpath += &target[0];
             } else {
                 lpath = &target[0];
             }
 
-            if ((lstat(lpath.c_str(), &st)) < 0) {
+            // follows the whole chain (a -> b -> c), relative to the
+            // directory fd so long paths work too
+            if (fstatat(dfd, name, &st, 0) < 0) {
                 fprintf(
                     stderr,
-                    "cannot access '%s': No such file or directory\n",
-                    name
+                    "cannot access '%s': %s\n",
+                    name,
+                    strerror(errno)
                 );
 
-                return new Entry(name, fullpath.c_str(), nullptr, nullptr);
+                failure(dfd == AT_FDCWD ? 2 : 1);
+                return new Entry(name, fullpath.c_str(), nullptr, nullptr, dfd);
             }
 
             fullpath = lpath;
@@ -409,7 +464,7 @@ static Entry *makeEntry(int dfd, const std::string &dirprefix,
 
     #endif /* S_ISLNK */
 
-    return new Entry(name, fullpath.c_str(), &st, parent);
+    return new Entry(name, fullpath.c_str(), &st, parent, dfd);
 }
 
 FileList listdir(const char *path)
@@ -419,7 +474,9 @@ FileList listdir(const char *path)
     int dfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
     if (dfd < 0) {
+        // only command line arguments are listed
         fprintf(stderr, "Unable to open %s!\n", path);
+        failure(2);
         return lst;
     }
 
@@ -429,6 +486,8 @@ FileList listdir(const char *path)
     DIR *dir = fdopendir(dfd);
 
     if (dir == nullptr) {
+        fprintf(stderr, "Unable to open %s!\n", path);
+        failure(2);
         close(dfd);
         return lst;
     }
@@ -643,7 +702,24 @@ FileList listdir(const char *path)
             #ifdef USE_GIT
             if (e->mode != 0) {
                 const std::string &name = names[i];
-                unsigned int flags = inrepo ? ctx.flags[i] : NO_FLAGS;
+                unsigned int flags = NO_FLAGS;
+
+                // .git itself never shows up in a status, it is no more
+                // untracked than it is tracked
+                if (inrepo && name != ".git") {
+                    flags = ctx.flags[i];
+
+                    if ((flags & GIT_SUBTREE_IGNORED) != 0) {
+                        flags &= ~GIT_SUBTREE_IGNORED;
+
+                        // only ignored files below ("objs/" with *.o)
+                        if (flags == 0) {
+                            flags = GIT_STATUS_IGNORED;
+                        }
+
+                        ctx.flags[i] = flags; // read again for nested repos
+                    }
+                }
 
                 // nested repositories are checked below (submodules were
                 // handled with the status passes)
@@ -729,6 +805,11 @@ void printdir(FileList *lst, std::string *out)
             } else if ((sort & SORT_SIZE) == SORT_SIZE) {
                 cmp = a->bsize - b->bsize;
             }
+
+            // the sorts are not stable, ties go by name like ls
+            if (cmp == 0) {
+                cmp = b->file.compare(a->file);
+            }
         }
 
         if (reversed) {
@@ -768,7 +849,8 @@ void printdir(FileList *lst, std::string *out)
         }
     }
 
-    const int width = std::max(rowlen, maxtotlen + 1);
+    // at least one space between columns
+    const int width = std::max(rowlen, maxtotlen) + 1;
 
     int columns = 1;
 
@@ -864,30 +946,33 @@ static int64_t parseAge(const char *value, int64_t def)
     }
 
     char *end = nullptr;
+    errno = 0;
     int64_t n = std::strtoll(value, &end, 10);
-
-    if (end == value || n < 0) {
-        fprintf(stderr, "Invalid age '%s', using %ld seconds\n", value,
-                static_cast<long>(def));
-        return def;
-    }
 
     while (*end == ' ') {
         end++;
     }
 
+    int64_t unit = 0;
+
     switch (*end) {
-        case '\0': case 's': return n;
-        case 'm': return n * 60;
-        case 'h': return n * 3600;
-        case 'd': return n * 86400;
-        case 'w': return n * 604800;
-        case 'y': return n * 31557600;
-        default:
-            fprintf(stderr, "Invalid age '%s', using %ld seconds\n", value,
-                    static_cast<long>(def));
-            return def;
+        case '\0': case 's': unit = 1; break;
+        case 'm': unit = 60; break;
+        case 'h': unit = 3600; break;
+        case 'd': unit = 86400; break;
+        case 'w': unit = 604800; break;
+        case 'y': unit = 31557600; break;
+        default: break;
     }
+
+    if (end == value || n < 0 || errno == ERANGE || unit == 0 ||
+            n > INT64_MAX / unit) {
+        fprintf(stderr, "Invalid age '%s', using %ld seconds\n", value,
+                static_cast<long>(def));
+        return def;
+    }
+
+    return n * unit;
 }
 
 void loadconfig()
@@ -914,10 +999,8 @@ void loadconfig()
 
         stbsp_snprintf(&filename[0], PATH_MAX, "%s%s", confdir, &file[0]);
 
-        if (!exists(&filename[0])) {
-            stbsp_snprintf(&filename[0], PATH_MAX, "./lsext.ini");
-        }
-
+        // never ./lsext.ini, a checkout could change output or inject
+        // escape sequences
         if (exists(&filename[0])) {
             ini = iniparser_load(&filename[0]);
         }
@@ -969,7 +1052,7 @@ void loadconfig()
     settings.color.suffix.exec.bg = GETINT("colors:suffix_exec_bg", -1);
     settings.color.suffix.dir.bg = GETINT("colors:suffix_dir_bg", -1);
     settings.color.suffix.link.bg = GETINT("colors:suffix_link_bg", -1);
-    settings.color.suffix.mountpoint.bg = GETINT("colors:suffix_mointpoint_fg",
+    settings.color.suffix.mountpoint.bg = GETINT("colors:suffix_mountpoint_bg",
                                           -1);
 
     settings.color.perm.none.fg = GETINT("colors:perm_none_fg", 0);
@@ -1248,22 +1331,89 @@ void printHelp(const char *name)
     printf("  default list format: \"%s\"\n", settings.list_format.c_str());
 }
 
+// -N has to be known before the config is loaded, the other options are
+// applied on top of the config afterwards
+static bool noConfigArg(int argc, const char *argv[])
+{
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+
+        if (arg[0] != '-' || arg[1] == '\0') {
+            continue;
+        }
+
+        if (arg[1] == '-') {
+            if (arg[2] == '\0') {
+                break; // the rest are files
+            }
+
+            // "--format X", getopt_long also takes unique prefixes
+            const size_t len = strlen(arg + 2);
+
+            if (strchr(arg, '=') == nullptr) {
+                for (const option *o = &long_options[0]; o->name != nullptr; o++) {
+                    if (o->has_arg == required_argument &&
+                            strncmp(o->name, arg + 2, len) == 0) {
+                        i++;
+                        break;
+                    }
+                }
+            }
+
+            continue;
+        }
+
+        for (const char *o = arg + 1; *o != '\0'; o++) {
+            if (*o == 'N') {
+                return true;
+            }
+
+            // the value is the rest of this argument or the next one
+            if (*o == 'c' || *o == 'F') {
+                if (o[1] == '\0') {
+                    i++;
+                }
+
+                break;
+            }
+        }
+    }
+
+    return false;
+}
+
 int main(int argc, const char *argv[])
 {
-    settings.no_conf = false;
+    // character widths only, numbers and dates stay in the C locale
+    setlocale(LC_CTYPE, "");
+
+    settings.no_conf = noConfigArg(argc, argv);
 
     loadconfig();
 
     bool parse = true;
+    bool format_given = false;
 
     while (parse) {
         int c = getopt_long(argc, const_cast<char **>(argv), "c:LMGgarfXtSAlnF:ChN",
                             long_options, 0);
 
         switch (c) {
-            case 'c':
-                settings.forced_columns = std::strtol(optarg, nullptr, 10);
+            case 'c': {
+                char *end = nullptr;
+                errno = 0;
+                long n = std::strtol(optarg, &end, 10);
+
+                if (errno != 0 || end == optarg || *end != '\0' ||
+                    n < 1 || n > INT_MAX) {
+                    fprintf(stderr, "%s: invalid column count '%s'\n",
+                            argv[0], optarg);
+                    return 2;
+                }
+
+                settings.forced_columns = static_cast<int>(n);
                 break;
+            }
 
             case 'L':
                 settings.resolve_links = !settings.resolve_links;
@@ -1314,12 +1464,6 @@ int main(int argc, const char *argv[])
 
             case 'l':
                 settings.list = !settings.list;
-
-                if (settings.list) {
-                    settings.format = settings.list_format;
-                    settings.forced_columns = 1;
-                }
-
                 break;
 
             case 'n':
@@ -1331,21 +1475,40 @@ int main(int argc, const char *argv[])
                 break;
 
             case 'N':
-                settings.no_conf = true;
-                loadconfig();
+                // handled before loading the config
                 break;
 
             case 'F':
                 settings.format = optarg;
+                format_given = true;
                 break;
 
             case 'h':
                 printHelp(argv[0]);
                 return EXIT_SUCCESS;
 
-            default:
+            case -1:
                 parse = false;
                 break;
+
+            default: {
+                // getopt_long has printed what was wrong
+                const char *base = strrchr(argv[0], '/');
+                fprintf(stderr, "Try '%s --help' for more information.\n",
+                        base != nullptr ? base + 1 : argv[0]);
+                return 2;
+            }
+        }
+    }
+
+    // list = 1 in the config is the same as -l, which toggles it
+    if (settings.list) {
+        if (!format_given) {
+            settings.format = settings.list_format;
+        }
+
+        if (settings.forced_columns == 0) {
+            settings.forced_columns = 1;
         }
     }
 
@@ -1380,8 +1543,9 @@ int main(int argc, const char *argv[])
 
     if (argc - optind > 0) {
         args.assign(argv + optind, argv + argc);
-        std::stable_sort(args.begin(), args.end(), [](const char *a, const char *b) {
-            return strlen(a) < strlen(b);
+        // by name like ls, nothing depends on the order
+        std::sort(args.begin(), args.end(), [](const char *a, const char *b) {
+            return strcmp(a, b) < 0;
         });
     } else {
         args.push_back(".");
@@ -1396,6 +1560,7 @@ int main(int argc, const char *argv[])
         // follow a symlinked argument so links to directories get listed
         if (stat(curr, &st) < 0 && lstat(curr, &st) < 0) {
             fprintf(stderr, "Unable to open %s!\n", curr);
+            failure(2);
         } else if (S_ISDIR(st.st_mode)) {
             dirs.emplace_back(curr, FileList());
         } else {
@@ -1448,5 +1613,5 @@ int main(int argc, const char *argv[])
     }
     #endif
 
-    return EXIT_SUCCESS;
+    return exit_status.load();
 }
